@@ -1,4 +1,5 @@
 ﻿import { useState, useCallback, useEffect, useRef } from "react";
+import AuraFace from "./AuraFace";
 
 type VoiceState = "idle" | "listening" | "thinking" | "speaking";
 
@@ -15,6 +16,22 @@ function getToken(): string | null {
   return null;
 }
 
+function getUserDisplayName(): string {
+  // Try to get name from auth blob if it's there
+  const authRaw = localStorage.getItem("auth");
+  if (authRaw) {
+    try {
+      const auth = JSON.parse(authRaw);
+      if (auth.user?.email) {
+        // Return the part before the @ as a name (e.g., admin@acme.com -> admin)
+        return auth.user.email.split("@")[0];
+      }
+    } catch {}
+  }
+  // Fallback if not found
+  return "there";
+}
+
 export default function VoiceOrb({ size = 192 }: { size?: number }) {
   const [state, setState] = useState<VoiceState>("idle");
   const [transcript, setTranscript] = useState("");
@@ -23,7 +40,8 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
 
   const recognitionRef = useRef<any>(null);
   const shouldKeepListeningRef = useRef<boolean>(false);
-  const isProcessingRef = useRef<boolean>(false); // Locks double-sends
+  const isProcessingRef = useRef<boolean>(false);
+  const hasGreetedRef = useRef<boolean>(false); // Prevents repeating the greeting
 
   const voiceSupported =
     typeof window !== "undefined" &&
@@ -38,7 +56,7 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
     u.rate = 1.0;
     u.onstart = () => setState("speaking");
     u.onend = () => {
-      isProcessingRef.current = false; // Unlock when TTS finishes
+      isProcessingRef.current = false;
       setState("idle");
       if (shouldKeepListeningRef.current) {
         setState("listening");
@@ -54,14 +72,14 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
   }, [ttsSupported]);
 
   const sendMessage = useCallback(async (text: string) => {
-    if (isProcessingRef.current) return; // Block double-sends
+    if (isProcessingRef.current) return;
     isProcessingRef.current = true;
     
     const token = getToken();
     if (!token) { setError("Not logged in"); setState("idle"); return; }
     
     setState("thinking");
-    setTranscript(""); // Clear transcript immediately so it doesn't resend
+    setTranscript("");
     
     try {
       const res = await fetch("http://127.0.0.1:8000/api/v1/assistant/chat", {
@@ -75,7 +93,7 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
       
       if (reply.trim()) {
         setLastReply(reply);
-        speak(reply); // isProcessing unlocks in the TTS onend callback
+        speak(reply);
       } else {
         isProcessingRef.current = false;
         setState("idle");
@@ -94,7 +112,6 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
   const restartListening = useCallback(() => {
     if (!shouldKeepListeningRef.current || !voiceSupported || isProcessingRef.current) return;
     
-    // FIX: Stop old microphone instance before starting a new one
     try { recognitionRef.current?.abort?.(); } catch {}
 
     try {
@@ -107,7 +124,7 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
       let finalText = "";
 
       recog.onresult = (event: any) => {
-        if (isProcessingRef.current) return; // Ignore mic while AI is thinking/speaking
+        if (isProcessingRef.current) return;
         
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -118,11 +135,10 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
         
         setTranscript(finalText || interim);
 
-        // When sentence is finalized, send it
         if (finalText.trim()) {
           const textToSend = finalText.trim();
-          finalText = ""; // Clear local accumulator so it doesn't repeat
-          try { recog.stop(); } catch {} // Pause mic while sending
+          finalText = "";
+          try { recog.stop(); } catch {}
           sendMessage(textToSend);
         }
       };
@@ -140,7 +156,6 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
       };
 
       recog.onend = () => {
-        // Restart if we are idle and still supposed to be listening
         if (shouldKeepListeningRef.current && !isProcessingRef.current && (state !== "thinking" && state !== "speaking")) {
           setTimeout(() => restartListeningRef.current(), 250);
         }
@@ -154,22 +169,11 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
       console.error("Failed to start recognition:", e);
       setState("idle");
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voiceSupported, sendMessage, state]);
 
   useEffect(() => {
     restartListeningRef.current = restartListening;
   }, [restartListening]);
-
-  const stopAll = useCallback(() => {
-    shouldKeepListeningRef.current = false;
-    isProcessingRef.current = false;
-    try { recognitionRef.current?.abort?.(); } catch {}
-    if (ttsSupported) window.speechSynthesis.cancel();
-    setState("idle");
-    setTranscript("");
-    setLastReply("");
-  }, [ttsSupported]);
 
   const handleOrbClick = useCallback(() => {
     if (state === "idle") {
@@ -177,11 +181,27 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
       setTranscript("");
       setLastReply("");
       setError(null);
+      
+      // If this is the first time clicking, send an invisible prompt to greet the user
+      if (!hasGreetedRef.current) {
+        hasGreetedRef.current = true;
+        const name = getUserDisplayName();
+        sendMessage(`The user's name is ${name}. Please greet them warmly, introduce yourself as Aura, and ask how you can help. Keep it brief (1-2 sentences).`);
+        return; // sendMessage will handle TTS and restart listening when done
+      }
+
       restartListening();
     } else {
-      stopAll();
+      // Stop everything
+      shouldKeepListeningRef.current = false;
+      isProcessingRef.current = false;
+      try { recognitionRef.current?.abort?.(); } catch {}
+      if (ttsSupported) window.speechSynthesis.cancel();
+      setState("idle");
+      setTranscript("");
+      setLastReply("");
     }
-  }, [state, restartListening, stopAll]);
+  }, [state, restartListening, sendMessage, ttsSupported]);
 
   useEffect(() => {
     return () => {
@@ -202,34 +222,17 @@ export default function VoiceOrb({ size = 192 }: { size?: number }) {
     <div className="flex flex-col items-center">
       <button
         onClick={handleOrbClick}
-        className={`relative rounded-full bg-gradient-to-br from-blue-400 to-blue-700 ${ring} ${pulse} transition-all duration-300 flex items-center justify-center`}
+        className={`relative rounded-full bg-transparent ${ring} ${pulse} transition-all duration-300 flex items-center justify-center`}
         style={{ width: size, height: size }}
       >
-        <div
-          className="bg-white/20 rounded-full flex items-center justify-center"
-          style={{ width: size * 0.33, height: size * 0.33 }}
-        >
-          {state === "listening" ? (
-            <svg width={size * 0.18} height={size * 0.18} viewBox="0 0 24 24" fill="white">
-              <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z" />
-            </svg>
-          ) : state === "thinking" ? (
-            <div className="w-2 h-2 bg-white rounded-full animate-bounce" />
-          ) : state === "speaking" ? (
-            <svg width={size * 0.18} height={size * 0.18} viewBox="0 0 24 24" fill="white">
-              <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05A4.5 4.5 0 0 0 16.5 12zM14 3.23v2.06a7 7 0 0 1 0 13.42v2.06a9 9 0 0 0 0-17.54z" />
-            </svg>
-          ) : (
-            <div className="w-3 h-3 bg-white rounded-full" />
-          )}
-        </div>
+        <AuraFace state={state} size={size * 0.9} />
       </button>
 
       <div className="mt-4 text-sm text-gray-400 min-h-[20px] text-center">
         {state === "listening" && "Listening... (click orb to stop)"}
         {state === "thinking" && "Thinking..."}
         {state === "speaking" && "Speaking... (click orb to interrupt)"}
-        {state === "idle" && "Click the orb to speak — stays on until you click again"}
+        {state === "idle" && (hasGreetedRef.current ? "Click the orb to speak — stays on until you click again" : "Click the orb to speak")}
       </div>
 
       {transcript && (

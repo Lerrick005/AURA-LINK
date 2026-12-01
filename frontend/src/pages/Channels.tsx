@@ -74,7 +74,7 @@ export default function Channels() {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setSecret(data.secret || null);
+      setSecret(data.webhook_secret || data.secret || null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate secret");
     } finally {
