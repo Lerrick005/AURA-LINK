@@ -17,6 +17,30 @@ function ChannelCard({ name, count, icon, color }: { name: string, count: string
 }
 
 export default function Dashboard() {
+  const [stats, setStats] = useState({ total: 0, completed: 0, failed: 0, escalated: 0 });
+
+  useEffect(() => {
+    const token = localStorage.getItem("token");
+    if (!token) return;
+
+    // FIX: Changed /executions to /runs to match the backend OpenAPI spec
+    fetch("http://127.0.0.1:8000/api/v1/runs", {
+      headers: { "Authorization": `Bearer ${token}` }
+    })
+      .then(res => res.json())
+      .then(data => {
+        // FIX: The backend returns { items: [...], total: N }
+        const runs = data.items || [];
+        setStats({
+          total: data.total || runs.length,
+          completed: runs.filter((r: any) => r.status === "completed").length,
+          failed: runs.filter((r: any) => r.status === "failed").length,
+          escalated: runs.filter((r: any) => r.status === "escalated").length,
+        });
+      })
+      .catch(err => console.error("Failed to load stats", err));
+  }, []);
+
   return (
     <div className="p-8 relative min-h-screen">
       <div className="flex justify-between items-start mb-8 relative z-10">
@@ -25,7 +49,7 @@ export default function Dashboard() {
           <p className="text-gray-500">Every channel, one AI teammate</p>
         </div>
         <div className="text-sm text-gray-500 bg-white px-4 py-2 rounded-lg border border-gray-200">
-          Live • 0 runs processed
+          Live • {stats.total} runs processed
         </div>
       </div>
 
@@ -53,7 +77,7 @@ export default function Dashboard() {
              <div className="mt-12 bg-black/40 rounded-xl p-6 text-sm font-mono border border-white/10">
                <div className="text-blue-400 mb-2">System: Auralink engine initialized.</div>
                <div className="text-emerald-400 mb-4">Status: Connected to backend.</div>
-               <div className="text-gray-500 pt-4 border-t border-white/10">Waiting for first workflow trigger...</div>
+               <div className="text-gray-500 pt-4 border-t border-white/10">Processed {stats.total} tasks.</div>
              </div>
           </div>
         </div>
@@ -62,15 +86,15 @@ export default function Dashboard() {
         <div className="flex flex-col gap-4">
           <div className="bg-white border border-gray-200 rounded-xl p-4 flex gap-4 items-center shadow-sm w-64">
             <div className="w-10 h-10 rounded-full bg-teal-50 flex items-center justify-center text-teal-600"><FaBolt /></div>
-            <div><div className="font-semibold text-gray-900">Instant answers</div><div className="text-sm text-gray-500">0 resolved</div></div>
+            <div><div className="font-semibold text-gray-900">Completed</div><div className="text-sm text-gray-500">{stats.completed} runs</div></div>
           </div>
           <div className="bg-white border border-gray-200 rounded-xl p-4 flex gap-4 items-center shadow-sm w-64">
             <div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center text-blue-600"><FaCodeBranch /></div>
-            <div><div className="font-semibold text-gray-900">Smart routing</div><div className="text-sm text-gray-500">0 routed</div></div>
+            <div><div className="font-semibold text-gray-900">Failed</div><div className="text-sm text-gray-500">{stats.failed} runs</div></div>
           </div>
           <div className="bg-white border border-gray-200 rounded-xl p-4 flex gap-4 items-center shadow-sm w-64">
             <div className="w-10 h-10 rounded-full bg-orange-50 flex items-center justify-center text-orange-600"><FaUser /></div>
-            <div><div className="font-semibold text-gray-900">Human handoff</div><div className="text-sm text-gray-500">0 escalated</div></div>
+            <div><div className="font-semibold text-gray-900">Escalated</div><div className="text-sm text-gray-500">{stats.escalated} runs</div></div>
           </div>
           <div className="bg-white border border-gray-200 rounded-xl p-4 flex gap-4 items-center shadow-sm w-64">
             <div className="w-10 h-10 rounded-full bg-purple-50 flex items-center justify-center text-purple-600"><FaBook /></div>

@@ -1,13 +1,13 @@
 ﻿"""Auth endpoints: /auth/login, /auth/refresh, /auth/logout."""
 from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, Response, status
+from sqlalchemy import select
 
-from app.core.db import tenant_session
+from app.core.db import tenant_session, get_owner_sessionmaker
 from app.modules.auth.schemas import LoginRequest, LoginResponse, TokenPair, UserOut
 from app.modules.auth.service import (
     InvalidCredentials, InvalidRefresh, login, logout, refresh,
 )
-
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -15,12 +15,28 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 @router.post("/login", response_model=LoginResponse)
 async def login_endpoint(body: LoginRequest, request: Request, response: Response):
     org_id = request.headers.get("x-org-id")
-    if not org_id:
-        raise HTTPException(status_code=400, detail="x-org-id header required")
+
     ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
         request.client.host if request.client else None
     )
     ua = request.headers.get("user-agent")
+
+    # If caller did not specify an org, resolve the user's default org from membership.
+    if not org_id:
+        from app.modules.auth.models import User, Membership
+        async with get_owner_sessionmaker()() as os_:
+            user_row = (await os_.execute(
+                select(User).where(User.email == body.email)
+            )).scalar_one_or_none()
+            if user_row is None:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_credentials")
+            membership = (await os_.execute(
+                select(Membership).where(Membership.user_id == user_row.id).limit(1)
+            )).scalar_one_or_none()
+            if membership is None:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_credentials")
+            org_id = membership.org_id
+
     try:
         async with tenant_session(org_id) as s:
             user, sess, access, ref = await login(
@@ -28,6 +44,7 @@ async def login_endpoint(body: LoginRequest, request: Request, response: Respons
             )
     except InvalidCredentials:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_credentials")
+
     response.set_cookie(
         key="refresh_token", value=ref, httponly=True, secure=True, samesite="strict",
         max_age=30 * 24 * 3600, path="/auth",
@@ -44,19 +61,6 @@ async def refresh_endpoint(request: Request, response: Response):
     ref = request.cookies.get("refresh_token")
     if not ref:
         raise HTTPException(status_code=401, detail="no_refresh_token")
-    try:
-        import jwt
-        claims = jwt.decode(ref, options={"verify_signature": False})
-        org_id = None
-        # org_id resolution: refresh row carries it; we trust the row, not the token
-        async with tenant_session("00000000-0000-0000-0000-000000000000") as s:
-            pass
-    except Exception:
-        pass
-    # The refresh flow needs to load the session without knowing org up front.
-    # We use the session id from the token, then read its org_id from the row.
-    from sqlalchemy import select
-    from app.modules.auth.models import Session as SessionRow
     import jwt
     try:
         claims = jwt.decode(ref, options={"verify_signature": False})
@@ -65,8 +69,7 @@ async def refresh_endpoint(request: Request, response: Response):
     sid = claims.get("sid")
     if not sid:
         raise HTTPException(status_code=401, detail="invalid_refresh_token")
-    # Peek the session via owner engine to learn org_id, then use tenant_session
-    from app.core.db import get_owner_sessionmaker
+    from app.modules.auth.models import Session as SessionRow
     async with get_owner_sessionmaker()() as os_:
         row = (await os_.execute(select(SessionRow).where(SessionRow.id == sid))).scalar_one_or_none()
     if row is None:
@@ -95,9 +98,7 @@ async def logout_endpoint(request: Request, response: Response):
         sid = claims.get("sid")
     except Exception:
         return Response(status_code=204)
-    from sqlalchemy import select
     from app.modules.auth.models import Session as SessionRow
-    from app.core.db import get_owner_sessionmaker
     async with get_owner_sessionmaker()() as os_:
         row = (await os_.execute(select(SessionRow).where(SessionRow.id == sid))).scalar_one_or_none()
     if row is None:
