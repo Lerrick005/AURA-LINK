@@ -1,130 +1,249 @@
-﻿import { useEffect, useRef, useState } from "react";
-import { apiPost } from "../api/client";
-import { useAuth } from "../auth/AuthContext";
+﻿import { useState, useCallback, useEffect, useRef } from "react";
 
-type Props = {
-  onResult?: (r: { transcript: string; reply: string }) => void;
-  onError?: (msg: string) => void;
-};
+type VoiceState = "idle" | "listening" | "thinking" | "speaking";
 
-export default function VoiceOrb({ onResult, onError }: Props) {
-  const { auth } = useAuth();
-  const [pulse, setPulse] = useState(false);
-  const [listening, setListening] = useState(false);
-  const [busy, setBusy] = useState(false);
+function getToken(): string | null {
+  const legacy = localStorage.getItem("token");
+  if (legacy) return legacy;
+  const authRaw = localStorage.getItem("auth");
+  if (authRaw) {
+    try {
+      const auth = JSON.parse(authRaw);
+      return auth?.token || auth?.access_token || auth?.tokens?.access_token || null;
+    } catch { return null; }
+  }
+  return null;
+}
+
+export default function VoiceOrb({ size = 192 }: { size?: number }) {
+  const [state, setState] = useState<VoiceState>("idle");
+  const [transcript, setTranscript] = useState("");
+  const [lastReply, setLastReply] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
   const recognitionRef = useRef<any>(null);
+  const shouldKeepListeningRef = useRef<boolean>(false);
+  const isProcessingRef = useRef<boolean>(false); // Locks double-sends
 
-  // cosmetic pulse
-  useEffect(() => {
-    const interval = setInterval(() => setPulse((p) => !p), 1500);
-    return () => clearInterval(interval);
-  }, []);
+  const voiceSupported =
+    typeof window !== "undefined" &&
+    ("SpeechRecognition" in window || "webkitSpeechRecognition" in window);
+  const ttsSupported =
+    typeof window !== "undefined" && "speechSynthesis" in window;
 
-  const startListening = () => {
-    if (listening || busy) return;
-    if (!auth?.token) {
-      onError?.("Not logged in");
-      return;
-    }
-
-    const SR =
-      (window as any).SpeechRecognition ||
-      (window as any).webkitSpeechRecognition;
-    if (!SR) {
-      onError?.("Speech recognition not supported in this browser (try Chrome/Edge)");
-      return;
-    }
-
-    const recognition = new SR();
-    recognition.lang = "en-US";
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-    recognition.continuous = false;
-
-    recognition.onstart = () => setListening(true);
-    recognition.onend = () => setListening(false);
-    recognition.onerror = (e: any) => {
-      setListening(false);
-      onError?.(`mic error: ${e?.error ?? "unknown"}`);
-    };
-    recognition.onresult = async (event: any) => {
-      const transcript = event.results?.[0]?.[0]?.transcript?.trim();
-      if (!transcript) return;
-      setBusy(true);
-      try {
-        const res = await apiPost<{ reply: string }>(
-          "/assistant/chat",
-          auth.token,
-          { message: transcript },
-        );
-        const reply = res?.reply ?? "";
-        onResult?.({ transcript, reply });
-
-        if (reply && "speechSynthesis" in window) {
-          window.speechSynthesis.cancel();
-          window.speechSynthesis.speak(new SpeechSynthesisUtterance(reply));
-        }
-      } catch (err: any) {
-        onError?.(err?.message ?? "assistant call failed");
-      } finally {
-        setBusy(false);
+  const speak = useCallback((text: string) => {
+    if (!ttsSupported || !text) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 1.0;
+    u.onstart = () => setState("speaking");
+    u.onend = () => {
+      isProcessingRef.current = false; // Unlock when TTS finishes
+      setState("idle");
+      if (shouldKeepListeningRef.current) {
+        setState("listening");
+        restartListeningRef.current();
       }
     };
+    u.onerror = () => {
+      isProcessingRef.current = false;
+      setState("idle");
+      if (shouldKeepListeningRef.current) restartListeningRef.current();
+    };
+    window.speechSynthesis.speak(u);
+  }, [ttsSupported]);
 
-    recognitionRef.current = recognition;
+  const sendMessage = useCallback(async (text: string) => {
+    if (isProcessingRef.current) return; // Block double-sends
+    isProcessingRef.current = true;
+    
+    const token = getToken();
+    if (!token) { setError("Not logged in"); setState("idle"); return; }
+    
+    setState("thinking");
+    setTranscript(""); // Clear transcript immediately so it doesn't resend
+    
     try {
-      recognition.start();
-    } catch (e: any) {
-      setListening(false);
-      onError?.(`could not start: ${e?.message ?? e}`);
+      const res = await fetch("http://127.0.0.1:8000/api/v1/assistant/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ message: text }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const reply = data.reply || data.response || data.message || "";
+      
+      if (reply.trim()) {
+        setLastReply(reply);
+        speak(reply); // isProcessing unlocks in the TTS onend callback
+      } else {
+        isProcessingRef.current = false;
+        setState("idle");
+        if (shouldKeepListeningRef.current) restartListeningRef.current();
+      }
+    } catch (err) {
+      console.error("Chat error:", err);
+      setError(err instanceof Error ? err.message : "Failed");
+      isProcessingRef.current = false;
+      setState("idle");
     }
-  };
+  }, [speak]);
 
-  const stopListening = () => {
+  const restartListeningRef = useRef<() => void>(() => {});
+
+  const restartListening = useCallback(() => {
+    if (!shouldKeepListeningRef.current || !voiceSupported || isProcessingRef.current) return;
+    
+    // FIX: Stop old microphone instance before starting a new one
+    try { recognitionRef.current?.abort?.(); } catch {}
+
     try {
-      recognitionRef.current?.stop();
-    } catch {
-      /* ignore */
+      const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+      const recog = new SR();
+      recog.lang = "en-US";
+      recog.continuous = true;
+      recog.interimResults = true;
+
+      let finalText = "";
+
+      recog.onresult = (event: any) => {
+        if (isProcessingRef.current) return; // Ignore mic while AI is thinking/speaking
+        
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const t = event.results[i][0].transcript;
+          if (event.results[i].isFinal) finalText += t;
+          else interim += t;
+        }
+        
+        setTranscript(finalText || interim);
+
+        // When sentence is finalized, send it
+        if (finalText.trim()) {
+          const textToSend = finalText.trim();
+          finalText = ""; // Clear local accumulator so it doesn't repeat
+          try { recog.stop(); } catch {} // Pause mic while sending
+          sendMessage(textToSend);
+        }
+      };
+
+      recog.onerror = (event: any) => {
+        if (event.error === "no-speech" && shouldKeepListeningRef.current) {
+          setTimeout(() => restartListeningRef.current(), 300);
+          return;
+        }
+        if (event.error === "not-allowed") {
+          setError("Microphone access denied");
+          shouldKeepListeningRef.current = false;
+        }
+        setState("idle");
+      };
+
+      recog.onend = () => {
+        // Restart if we are idle and still supposed to be listening
+        if (shouldKeepListeningRef.current && !isProcessingRef.current && (state !== "thinking" && state !== "speaking")) {
+          setTimeout(() => restartListeningRef.current(), 250);
+        }
+      };
+
+      recognitionRef.current = recog;
+      recog.start();
+      setState("listening");
+      setError(null);
+    } catch (e) {
+      console.error("Failed to start recognition:", e);
+      setState("idle");
     }
-  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceSupported, sendMessage, state]);
 
-  const handleClick = () => {
-    if (listening) stopListening();
-    else startListening();
-  };
+  useEffect(() => {
+    restartListeningRef.current = restartListening;
+  }, [restartListening]);
 
-  const ringColor = listening ? "border-red-500/50" : "border-blue-500/30";
-  const innerRing = listening ? "border-red-500/30" : "border-blue-500/20";
-  const coreColor = listening
-    ? "from-red-400 via-red-600 to-rose-900 shadow-[0_0_60px_rgba(239,68,68,0.7)]"
-    : "from-blue-400 via-blue-600 to-indigo-900 shadow-[0_0_50px_rgba(59,130,246,0.6)]";
+  const stopAll = useCallback(() => {
+    shouldKeepListeningRef.current = false;
+    isProcessingRef.current = false;
+    try { recognitionRef.current?.abort?.(); } catch {}
+    if (ttsSupported) window.speechSynthesis.cancel();
+    setState("idle");
+    setTranscript("");
+    setLastReply("");
+  }, [ttsSupported]);
+
+  const handleOrbClick = useCallback(() => {
+    if (state === "idle") {
+      shouldKeepListeningRef.current = true;
+      setTranscript("");
+      setLastReply("");
+      setError(null);
+      restartListening();
+    } else {
+      stopAll();
+    }
+  }, [state, restartListening, stopAll]);
+
+  useEffect(() => {
+    return () => {
+      shouldKeepListeningRef.current = false;
+      try { recognitionRef.current?.abort?.(); } catch {}
+      if (ttsSupported) window.speechSynthesis.cancel();
+    };
+  }, [ttsSupported]);
+
+  const ring =
+    state === "listening" ? "shadow-[0_0_100px_rgba(239,68,68,0.9)]"
+    : state === "thinking" ? "shadow-[0_0_100px_rgba(59,130,246,0.9)]"
+    : state === "speaking" ? "shadow-[0_0_100px_rgba(168,85,247,0.9)]"
+    : "shadow-[0_0_60px_rgba(59,130,246,0.5)]";
+  const pulse = state !== "idle" ? "animate-pulse" : "";
 
   return (
-    <div className="relative flex items-center justify-center w-full h-full min-h-[200px]">
-      <div className={`absolute inset-0 rounded-full border ${ringColor} transition-all duration-1000 ${pulse ? "scale-110 opacity-0" : "scale-100 opacity-100"}`}></div>
-      <div className={`absolute inset-4 rounded-full border ${innerRing} transition-all duration-1000 delay-100 ${pulse ? "scale-110 opacity-0" : "scale-100 opacity-100"}`}></div>
-
+    <div className="flex flex-col items-center">
       <button
-        type="button"
-        onClick={handleClick}
-        disabled={busy}
-        aria-label={listening ? "Stop listening" : "Start listening"}
-        className={`relative w-32 h-32 rounded-full bg-gradient-to-br ${coreColor} flex items-center justify-center cursor-pointer group hover:scale-105 transition-transform disabled:opacity-60 disabled:cursor-wait`}
+        onClick={handleOrbClick}
+        className={`relative rounded-full bg-gradient-to-br from-blue-400 to-blue-700 ${ring} ${pulse} transition-all duration-300 flex items-center justify-center`}
+        style={{ width: size, height: size }}
       >
-        <div className="absolute top-2 left-4 w-10 h-10 bg-white/20 rounded-full blur-md"></div>
-
-        {busy ? (
-          <svg className="w-10 h-10 text-white/90 animate-spin" fill="none" viewBox="0 0 24 24">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
-          </svg>
-        ) : (
-          <svg className="w-10 h-10 text-white/90 group-hover:text-white transition-colors" fill="currentColor" viewBox="0 0 24 24">
-            <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"/>
-            <path d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"/>
-          </svg>
-        )}
+        <div
+          className="bg-white/20 rounded-full flex items-center justify-center"
+          style={{ width: size * 0.33, height: size * 0.33 }}
+        >
+          {state === "listening" ? (
+            <svg width={size * 0.18} height={size * 0.18} viewBox="0 0 24 24" fill="white">
+              <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z" />
+            </svg>
+          ) : state === "thinking" ? (
+            <div className="w-2 h-2 bg-white rounded-full animate-bounce" />
+          ) : state === "speaking" ? (
+            <svg width={size * 0.18} height={size * 0.18} viewBox="0 0 24 24" fill="white">
+              <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05A4.5 4.5 0 0 0 16.5 12zM14 3.23v2.06a7 7 0 0 1 0 13.42v2.06a9 9 0 0 0 0-17.54z" />
+            </svg>
+          ) : (
+            <div className="w-3 h-3 bg-white rounded-full" />
+          )}
+        </div>
       </button>
+
+      <div className="mt-4 text-sm text-gray-400 min-h-[20px] text-center">
+        {state === "listening" && "Listening... (click orb to stop)"}
+        {state === "thinking" && "Thinking..."}
+        {state === "speaking" && "Speaking... (click orb to interrupt)"}
+        {state === "idle" && "Click the orb to speak — stays on until you click again"}
+      </div>
+
+      {transcript && (
+        <div className="mt-2 text-xs text-blue-300 max-w-md text-center italic">
+          "{transcript}"
+        </div>
+      )}
+      {lastReply && state !== "thinking" && (
+        <div className="mt-2 text-xs text-gray-300 max-w-md text-center">
+          {lastReply.length > 140 ? lastReply.slice(0, 140) + "..." : lastReply}
+        </div>
+      )}
+
+      {error && <div className="mt-2 text-xs text-red-400">{error}</div>}
     </div>
   );
 }

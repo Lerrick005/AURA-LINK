@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, ReactNode } from "react";
+﻿import { createContext, useContext, useState, ReactNode } from "react";
 
 interface AuthState {
   token: string;
@@ -31,6 +31,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = () => {
     localStorage.removeItem("auth");
+    localStorage.removeItem("token");
     setAuth(null);
   };
 
