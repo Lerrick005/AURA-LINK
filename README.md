@@ -8,7 +8,7 @@
 ![Security](https://img.shields.io/badge/Security-Row_Level_Security_(RLS)-green)
 ![Status](https://img.shields.io/badge/Status-Stage_2_Complete-success)
 
-## 📖 Overview
+##  Overview
 
 **AURALINK** is a next-generation AI automation platform built to move beyond simple chatbots. It provides a robust framework for orchestrating intelligent agents that can execute real-world tasks, integrate with business systems, and automate complex workflows. 
 
